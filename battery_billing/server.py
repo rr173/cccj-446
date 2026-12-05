@@ -1,0 +1,200 @@
+"""Stdlib-only HTTP interface for the battery trailer billing service."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
+
+from .service import Service, ServiceError
+from .storage import Store
+
+
+class BillingHandler(BaseHTTPRequestHandler):
+    server: "BillingHTTPServer"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        # Keep local timeline output readable; errors are still logged by the
+        # exception handler below.
+        return
+
+    @property
+    def service(self) -> Service:
+        return self.server.service
+
+    def _send_json(self, status: int, payload: Any) -> None:
+        body = json.dumps(payload, ensure_ascii=False, indent=2, default=str).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ServiceError(400, "invalid_json", f"request body is not valid JSON: {exc}")
+        if not isinstance(value, dict):
+            raise ServiceError(400, "invalid_body", "JSON request body must be an object")
+        return value
+
+    def _query(self) -> dict[str, str]:
+        parsed = urlparse(self.path)
+        return {k: v[0] for k, v in parse_qs(parsed.query).items()}
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._dispatch("POST")
+
+    def _dispatch(self, method: str) -> None:
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        parts = [p for p in path.split("/") if p]
+        query = self._query()
+        try:
+            if method == "GET":
+                result = self._route_get(parts, query)
+            else:
+                body = self._read_json()
+                result = self._route_post(parts, body)
+            if result is not None:
+                self._send_json(200 if method == "GET" or path.endswith(("/payments", "/settle")) else 201, result)
+        except ServiceError as exc:
+            self._send_json(exc.status, {"error": {"code": exc.code, "message": exc.message}})
+        except Exception as exc:  # pragma: no cover - defensive boundary
+            traceback.print_exc()
+            self._send_json(500, {"error": {"code": "internal_error", "message": str(exc)}})
+
+    def _route_get(self, parts: list[str], query: dict[str, str]) -> Any:
+        s = self.service
+        if parts == ["health"]:
+            return {"ok": True, "service": "battery-trailer-billing", "time": _now()}
+        if parts == [] or parts == ["api"]:
+            return {
+                "service": "battery-trailer-billing",
+                "version": "1.0.0",
+                "endpoints": [
+                    "GET /health", "POST /api/trailers", "POST /api/sites",
+                    "POST /api/energy-supplies", "POST /api/sessions",
+                    "POST /api/sessions/{id}/permits",
+                    "POST /api/sessions/{id}/submeter-records",
+                    "POST /api/trailers/{id}/handovers",
+                    "POST /api/trailers/{id}/meter-changes",
+                    "POST /api/handovers/{id}/corrections",
+                    "POST /api/evaluations",
+                    "GET /api/credentials/{id}",
+                    "POST /api/credentials/{id}/payments",
+                    "POST /api/adjustments/{id}/settle",
+                    "GET /api/reconciliation?trailer_id=...",
+                    "GET /api/audit",
+                ],
+            }
+        if parts == ["api", "trailers"]:
+            return [dict(r) for r in s.store.fetchall("SELECT * FROM trailers ORDER BY created_at")]
+        if len(parts) == 3 and parts[:2] == ["api", "trailers"]:
+            return s.get_trailer(parts[2])
+        if parts == ["api", "sessions"]:
+            return s.list_sessions(query.get("trailer_id"))
+        if len(parts) == 3 and parts[:2] == ["api", "sessions"]:
+            return s.get_session(parts[2])
+        if len(parts) == 3 and parts[:2] == ["api", "credentials"]:
+            return s.get_credential(parts[2])
+        if len(parts) == 3 and parts[:2] == ["api", "evaluations"]:
+            return s.get_evaluation(parts[2])
+        if len(parts) == 3 and parts[:2] == ["api", "handovers"]:
+            return s.get_handover(parts[2])
+        if parts == ["api", "reconciliation"]:
+            trailer_id = query.get("trailer_id")
+            if not trailer_id:
+                row = s.store.fetchone("SELECT id FROM trailers ORDER BY created_at LIMIT 1")
+                if row is None:
+                    raise ServiceError(404, "trailer_not_found", "create a trailer first")
+                trailer_id = row["id"]
+            return s._reconcile_trailer(trailer_id)  # noqa: SLF001 - read-only aggregate
+        if parts == ["api", "audit"]:
+            limit = int(query.get("limit", "500"))
+            return s.audit_timeline(query.get("entity_type"), query.get("entity_id"), limit)
+        raise ServiceError(404, "route_not_found", f"no GET route for {path}")
+
+    def _route_post(self, parts: list[str], body: dict[str, Any]) -> Any:
+        s = self.service
+        if parts == ["api", "trailers"]:
+            return s.create_trailer(body)
+        if parts == ["api", "sites"]:
+            return s.create_site(body)
+        if parts == ["api", "energy-supplies"]:
+            return s.add_energy_supply(body)
+        if parts == ["api", "sessions"]:
+            return s.create_session(body)
+        if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "permits":
+            return s.revise_permit(parts[2], body)
+        if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "submeter-records":
+            return s.add_submeter_record(parts[2], body)
+        if len(parts) == 4 and parts[:2] == ["api", "trailers"] and parts[3] == "handovers":
+            return s.add_handover(parts[2], body)
+        if len(parts) == 4 and parts[:2] == ["api", "trailers"] and parts[3] == "meter-changes":
+            return s.add_handover(parts[2], {**body, "kind": "meter_replacement"})
+        if len(parts) == 4 and parts[:2] == ["api", "handovers"] and parts[3] == "corrections":
+            return s.correct_handover(parts[2], body)
+        if parts == ["api", "evaluations"]:
+            return s.evaluate(body)
+        if len(parts) == 4 and parts[:2] == ["api", "credentials"] and parts[3] == "payments":
+            return s.record_payment(parts[2], body)
+        if len(parts) == 4 and parts[:2] == ["api", "adjustments"] and parts[3] == "settle":
+            return s.settle_adjustment(parts[2], body)
+        raise ServiceError(404, "route_not_found", f"no POST route for /{'/'.join(parts)}")
+
+
+class BillingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int], service: Service):
+        super().__init__(server_address, BillingHandler)
+        self.service = service
+
+
+def _now() -> str:
+    from .timeutil import now_iso
+
+    return now_iso()
+
+
+def build_server(db_path: str = ":memory:", host: str = "127.0.0.1", port: int = 0) -> BillingHTTPServer:
+    if db_path != ":memory:":
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    store = Store(db_path)
+    service = Service(store)
+    return BillingHTTPServer((host, port), service)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Battery trailer session billing HTTP backend")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--db", default="data/billing.db")
+    args = parser.parse_args(argv)
+    httpd = build_server(args.db, args.host, args.port)
+    print(f"Battery billing API listening on http://{args.host}:{args.port} (db={args.db})", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.service.store.close()
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()

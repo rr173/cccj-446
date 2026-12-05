@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT"
+
+if [[ "${1:-}" == "server" ]]; then
+  shift
+  exec python3 -m battery_billing.server --db data/billing.db "$@"
+fi
+
+exec python3 scripts/timeline_demo.py "$@"

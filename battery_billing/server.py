@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
+from .dispatch_service import DispatchService
 from .service import Service, ServiceError
 from .storage import Store
 
@@ -25,6 +26,10 @@ class BillingHandler(BaseHTTPRequestHandler):
     @property
     def service(self) -> Service:
         return self.server.service
+
+    @property
+    def dispatch(self) -> DispatchService:
+        return self.server.dispatch
 
     def _send_json(self, status: int, payload: Any) -> None:
         body = json.dumps(payload, ensure_ascii=False, indent=2, default=str).encode("utf-8")
@@ -98,6 +103,14 @@ class BillingHandler(BaseHTTPRequestHandler):
                     "POST /api/adjustments/{id}/settle",
                     "GET /api/reconciliation?trailer_id=...",
                     "GET /api/audit",
+                    "POST /api/dispatch/rounds",
+                    "GET /api/dispatch/rounds",
+                    "GET /api/dispatch/rounds/{id}",
+                    "POST /api/dispatch/rounds/{id}/requests",
+                    "POST /api/dispatch/rounds/{id}/scenario",
+                    "POST /api/dispatch/rounds/{id}/commands",
+                    "POST /api/dispatch/rounds/{id}/pool/{trailer_id}/release",
+                    "GET /api/dispatch/events/{event_id}",
                 ],
             }
         if parts == ["api", "trailers"]:
@@ -125,6 +138,12 @@ class BillingHandler(BaseHTTPRequestHandler):
         if parts == ["api", "audit"]:
             limit = int(query.get("limit", "500"))
             return s.audit_timeline(query.get("entity_type"), query.get("entity_id"), limit)
+        if parts == ["api", "dispatch", "rounds"]:
+            return self.dispatch.list_rounds()
+        if len(parts) == 4 and parts[:3] == ["api", "dispatch", "rounds"]:
+            return self.dispatch.get_round(parts[3])
+        if len(parts) == 4 and parts[:2] == ["api", "dispatch"] and parts[2] == "events":
+            return self.dispatch.get_event(parts[3])
         raise ServiceError(404, "route_not_found", f"no GET route for {path}")
 
     def _route_post(self, parts: list[str], body: dict[str, Any]) -> Any:
@@ -153,6 +172,17 @@ class BillingHandler(BaseHTTPRequestHandler):
             return s.record_payment(parts[2], body)
         if len(parts) == 4 and parts[:2] == ["api", "adjustments"] and parts[3] == "settle":
             return s.settle_adjustment(parts[2], body)
+        if parts == ["api", "dispatch", "rounds"]:
+            return self.dispatch.create_round(body)
+        if len(parts) == 5 and parts[:3] == ["api", "dispatch", "rounds"] and parts[4] == "requests":
+            return self.dispatch.add_request(parts[3], body)
+        if len(parts) == 5 and parts[:3] == ["api", "dispatch", "rounds"] and parts[4] == "scenario":
+            return self.dispatch.register_scenario(parts[3], body)
+        if len(parts) == 5 and parts[:3] == ["api", "dispatch", "rounds"] and parts[4] == "commands":
+            return self.dispatch.issue_commands(parts[3], body)
+        if (len(parts) == 7 and parts[:3] == ["api", "dispatch", "rounds"]
+                and parts[4] == "pool" and parts[6] == "release"):
+            return self.dispatch.release_trailer(parts[3], parts[5], body)
         raise ServiceError(404, "route_not_found", f"no POST route for /{'/'.join(parts)}")
 
 
@@ -160,9 +190,11 @@ class BillingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address: tuple[str, int], service: Service):
+    def __init__(self, server_address: tuple[str, int], service: Service,
+                 dispatch: DispatchService):
         super().__init__(server_address, BillingHandler)
         self.service = service
+        self.dispatch = dispatch
 
 
 def _now() -> str:
@@ -176,7 +208,8 @@ def build_server(db_path: str = ":memory:", host: str = "127.0.0.1", port: int =
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     store = Store(db_path)
     service = Service(store)
-    return BillingHTTPServer((host, port), service)
+    dispatch = DispatchService(store, service)
+    return BillingHTTPServer((host, port), service, dispatch)
 
 
 def main(argv: list[str] | None = None) -> None:

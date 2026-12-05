@@ -6,16 +6,20 @@
 
 ```text
 battery_billing/
-  solver.py      # 整数可行域与每场用量区间投影
-  analysis.py    # 分表有界增量、丢失/回滚、总表交接与换表分析
-  storage.py     # SQLite 表结构、追加式证据与事务
-  service.py     # 领域服务、并发串行化、凭据生命周期、三方核对
-  server.py      # stdlib HTTP/JSON 接口
-  timeutil.py    # ISO-8601 时间处理
+  solver.py            # 整数可行域与每场用量区间投影
+  analysis.py          # 分表有界增量、丢失/回滚、总表交接与换表分析
+  storage.py           # SQLite 表结构、追加式证据与事务
+  service.py           # 领域服务、并发串行化、凭据生命周期、三方核对
+  dispatch.py          # 应急派车：时隙动作、路况情景搜索与状态重放（纯逻辑）
+  dispatch_service.py  # 应急派车：轮次、预约、逐格发令、揭晓与退池（事务/幂等）
+  server.py            # stdlib HTTP/JSON 接口
+  timeutil.py          # ISO-8601 时间处理
 scripts/
-  timeline_demo.py  # 小型时间线：启动本地 HTTP 服务并复现完整业务
+  timeline_demo.py     # 小型时间线：启动本地 HTTP 服务并复现完整业务
+  dispatch_demo.py     # 应急派车：路况揭晓前后的完整派车演示
 tests/
-  test_billing.py   # 求解器、生命周期、负余量、并发 HTTP 写入测试
+  test_billing.py      # 求解器、生命周期、负余量、并发 HTTP 写入测试
+  test_dispatch.py     # 应急派车引擎、服务、HTTP 与重启/幂等测试
 ```
 
 运行环境：Python 3.11+，无第三方依赖。
@@ -69,7 +73,7 @@ curl -s http://127.0.0.1:8080/health
 python3 -m unittest discover -s tests -v
 ```
 
-当前包含 8 个测试，覆盖：
+当前包含 21 个测试，覆盖：
 
 - 单场唯一、其余未知时先确认；
 - 可用电量收紧求和约束；
@@ -78,7 +82,29 @@ python3 -m unittest discover -s tests -v
 - 负余量拒绝新承诺、调低许可后释放容量；
 - 已付款凭据更正后 `pending_review`，新证据后按差额恢复；
 - 空证据不得生成零用量凭据；
-- 10 条分表记录与 3 次许可修订并发到达不丢失。
+- 10 条分表记录与 3 次许可修订并发到达不丢失；
+- 应急派车引擎：分情景方案、揭晓封线只限制新出发（在途可到站）、充电点每格一车、开供全额扣减；
+- 应急派车服务：入池校验与旧许可拦截、不可行预约拒绝、逐格发令、揭晓登记、幂等重放/冲突、退池与重启恢复。
+
+### 4. 应急派车演示（路况揭晓前后）
+
+```bash
+python3 scripts/dispatch_demo.py
+```
+
+脚本在临时 SQLite 库上启动本地 HTTP 服务，复现一次停电后的应急派车：
+
+- 路况未知时先确认东乡供电预约，后端只在所有互斥情景都能兑现时接单，并返回**公共先行动作**与各情景的后续方案；
+- 调度员逐格发令，揭晓时隙先登记实际场景再发该格指令；
+- 揭晓前已出发的拖车在线路封闭后仍到站并完成供电；
+- 同号同内容重放返回原结果、同号改内容拒绝；
+- 最后一格完成且双人交接实际计量后拖车才退池，轮次关闭。
+
+成功时末尾输出：
+
+```text
+DEMO PASSED: 路况揭晓前后的应急派车、公共先行动作、在途到站、幂等发令与退池交接全部复现
+```
 
 ## 时间线复现的业务数字
 
@@ -263,8 +289,111 @@ curl -s http://127.0.0.1:8080/api/evaluations \
 
 事务回滚，场次/许可不会部分写入。调低许可会创建新修订并把旧修订标记为 `superseded`，从而释放承诺余量；已确认场次的当前许可会标记为 `settled`。
 
-## 单位与边界约定
+## 应急派车（整数时隙 + 路况情景）
 
+应急派车解决“道路是否封闭要等巡查回报，但部分拖车必须在回报前出发”的问题。它在原有计费后端之上新增一条**轮次（round）**工作流，应急电量单独记账，实际计量仍走原有补能/交接接口。
+
+### 轮次模型与规则
+
+- 一轮调度覆盖整数时隙 `first_slot..last_slot`，预设起止时刻，所有动作在轮内开始并结束。
+- 开轮时登记：地点、单向线路及正整数拖行格数、充电点及每格充入量、入池拖车的起点与电池上限、路况揭晓时隙 `reveal_slot`，以及若干**互斥**情景，每个情景给出停用的线路。
+- 拖车从已有记录中选取；入池期初余额取该车在原能量台账上的**实测余额**，必须落在 `[0, 电池上限]`，且不得持有占用能量的旧许可（`reserved` 许可）。已在其他未退池轮次中的拖车不能再次入池。
+- 每车同一时隙只能拖行、充电、供电或等待：
+  - 拖行只占时间；线路封闭只限制**揭晓时隙及以后出发**的行程，揭晓前已经在途的车照常到站。
+  - 每个充电点每格只能给一车充电，充入后按电池上限截顶。
+  - 服务订单由一辆车在场连续服务 `duration_slots` 格；开供时须备足并**一次性扣足**整单 `energy_kwh`。
+- 预约（订单）给出服务地点、最早/最晚开始时隙、连续服务格数与整数电量。只有在**新旧所有预约仍能一起兑现**时才接单；路况揭晓前，所有尚可能的情景必须使用相同的揭晓前动作（公共前缀），揭晓后才允许分头安排。
+- 调度员**逐格发令**：提交本格要开始的动作，空闲且未安排动作的车原地等候。每次发令都会验证这些动作在所有尚可能情景下仍能保住全部预约；揭晓时隙必须先登记实际情景，再发该格指令。已发动作固定，在途/服务中/已完成状态按时段推进。
+- 最后一格完成、且调度员确认已通过原有双人交接接口登记实际计量后，拖车才能退池；全部拖车退池后轮次关闭，退池车辆才能加入下一轮或承担新的旧场次电量承诺。
+- 接单、发令、揭晓与退池交错进行时，`GET /api/dispatch/rounds/{id}` 返回完整调度状态（配置、预约、已发指令、逐格时间线、各车电量/位置/忙闲与当前可行方案）。所有状态持久化，重启后按已接预约、已发指令与实际路况续办。
+
+### 幂等与冲突
+
+所有派书写接口都可带 `event_id`：
+
+- 同 `event_id`、同内容重放：返回首次成功结果，不重复写库、不重复记账；
+- 同 `event_id`、不同内容：返回 `409 idempotency_conflict`。
+
+无法兑现的新预约返回 `409 reservation_infeasible`，但会保留一条 `rejected` 记录与事件，便于审计；带相同 `event_id` 重放时返回该原始拒绝结果。
+
+### 应急派车 HTTP 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/dispatch/rounds` | 开轮：时隙窗口、揭晓时隙、地点/线路/充电点/情景/入池拖车 |
+| GET | `/api/dispatch/rounds` | 列出所有轮次 |
+| GET | `/api/dispatch/rounds/{id}` | 完整调度状态、时间线与当前可行方案 |
+| POST | `/api/dispatch/rounds/{id}/requests` | 提交供电预约；可行才接单，返回公共前缀与分情景方案 |
+| POST | `/api/dispatch/rounds/{id}/scenario` | 在揭晓时隙登记实际路况情景 |
+| POST | `/api/dispatch/rounds/{id}/commands` | 逐格发令（本格开始的动作；空闲车默认等待） |
+| POST | `/api/dispatch/rounds/{id}/pool/{trailer_id}/release` | 交接实际计量后单车退池 |
+| GET | `/api/dispatch/events/{event_id}` | 按幂等号回查首次结果 |
+
+### 开轮请求示例
+
+```bash
+curl -s http://127.0.0.1:8080/api/dispatch/rounds \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "RND-01",
+    "first_slot": 0,
+    "last_slot": 5,
+    "start_time": "2026-12-05T08:00:00+08:00",
+    "end_time": "2026-12-05T15:00:00+08:00",
+    "reveal_slot": 2,
+    "locations": ["DEPOT", "EAST", "WEST"],
+    "lines": [
+      {"id": "L-DE", "origin": "DEPOT", "destination": "EAST", "distance_slots": 2},
+      {"id": "L-DW", "origin": "DEPOT", "destination": "WEST", "distance_slots": 2}
+    ],
+    "chargers": [{"id": "CHG-DEPOT", "location": "DEPOT", "charge_per_slot": 3}],
+    "scenarios": [
+      {"id": "SCN-WEST-CLOSED", "disabled_lines": ["L-DW"]},
+      {"id": "SCN-DIRECT-CLOSED", "disabled_lines": ["L-DE"]}
+    ],
+    "pool": [
+      {"trailer_id": "TRL-01", "start_location": "DEPOT", "battery_cap": 10}
+    ]
+  }'
+```
+
+注意 `pool` 不传期初余额：后端按拖车在原能量台账上的实测余额取数并校验，避免应急记账与物理台账脱节。
+
+### 预约与发令示例
+
+```bash
+# 路况未知时确认预约（所有情景可兑现才接单）
+curl -s http://127.0.0.1:8080/api/dispatch/rounds/RND-01/requests \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "REQ-EAST-01",
+    "location": "EAST",
+    "earliest_slot": 3,
+    "latest_slot": 4,
+    "duration_slots": 1,
+    "energy_kwh": 5,
+    "event_id": "EVT-REQ-EAST"
+  }'
+
+# 逐格发令：本格开始的动作；未列出的空闲车原地等候
+curl -s http://127.0.0.1:8080/api/dispatch/rounds/RND-01/commands \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "slot": 0,
+    "actions": [
+      {"trailer_id": "TRL-01", "type": "charge", "charger_id": "CHG-DEPOT"}
+    ],
+    "event_id": "EVT-CMD-0"
+  }'
+```
+
+预约/发令响应中的 `feasibility` 包含：
+
+- `common_prefix`：各情景必须共享的揭晓前动作；
+- `scenario_plans`：每个尚可能情景（揭晓后仅实际情景）的完整可执行方案；
+- `search_limited`：各情景搜索是否触及节点上限（正常规模下为 `false`）。
+
+## 单位与边界约定
 - 电表读数、用量、许可、可用电量均为整数 kWh。
 - `unit_price` 是合同约定的整数单价（记账单位/kWh），金额为 `quantity * unit_price`；如使用分，可把单价解释为“分/kWh”，接口不做币种换算。
 - 时间使用 ISO-8601；无时区后缀按 UTC 处理，演示统一使用 `+08:00`。

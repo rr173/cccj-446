@@ -207,6 +207,86 @@ CREATE TABLE IF NOT EXISTS audit_log (
     payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- Emergency dispatch (integer time-slot rounds under mutually exclusive
+-- road-closure scenarios)
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS dispatch_rounds (
+    id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    first_slot INTEGER NOT NULL,
+    last_slot INTEGER NOT NULL,
+    start_time TEXT NOT NULL,
+    end_time TEXT NOT NULL,
+    reveal_slot INTEGER NOT NULL,
+    cursor_slot INTEGER NOT NULL DEFAULT 0,
+    locations_json TEXT NOT NULL,
+    lines_json TEXT NOT NULL,
+    chargers_json TEXT NOT NULL,
+    scenarios_json TEXT NOT NULL,
+    actual_scenario_id TEXT,
+    revealed_at TEXT,
+    content_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dispatch_pool (
+    round_id TEXT NOT NULL REFERENCES dispatch_rounds(id),
+    trailer_id TEXT NOT NULL REFERENCES trailers(id),
+    start_location TEXT NOT NULL,
+    opening_balance INTEGER NOT NULL,
+    battery_cap INTEGER NOT NULL,
+    released_at TEXT,
+    handover_id TEXT,
+    release_note TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (round_id, trailer_id)
+);
+
+CREATE TABLE IF NOT EXISTS dispatch_requests (
+    id TEXT PRIMARY KEY,
+    round_id TEXT NOT NULL REFERENCES dispatch_rounds(id),
+    location TEXT NOT NULL,
+    earliest_slot INTEGER NOT NULL,
+    latest_slot INTEGER NOT NULL,
+    duration_slots INTEGER NOT NULL,
+    energy_kwh INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'accepted',
+    reject_reason TEXT NOT NULL DEFAULT '',
+    event_id TEXT UNIQUE,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dispatch_commands (
+    id TEXT PRIMARY KEY,
+    round_id TEXT NOT NULL REFERENCES dispatch_rounds(id),
+    slot INTEGER NOT NULL,
+    trailer_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    line_id TEXT,
+    charger_id TEXT,
+    order_id TEXT,
+    energy_kwh INTEGER,
+    duration_slots INTEGER,
+    location TEXT,
+    event_id TEXT UNIQUE,
+    content_hash TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(round_id, slot, trailer_id)
+);
+
+CREATE TABLE IF NOT EXISTS dispatch_events (
+    id TEXT PRIMARY KEY,
+    round_id TEXT NOT NULL REFERENCES dispatch_rounds(id),
+    event_id TEXT UNIQUE,
+    action TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 

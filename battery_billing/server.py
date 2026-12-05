@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
+from .cross_station import CrossStationService
 from .dispatch_service import DispatchService
 from .service import Service, ServiceError
 from .storage import Store
@@ -30,6 +31,10 @@ class BillingHandler(BaseHTTPRequestHandler):
     @property
     def dispatch(self) -> DispatchService:
         return self.server.dispatch
+
+    @property
+    def cross(self) -> CrossStationService:
+        return self.server.cross
 
     def _send_json(self, status: int, payload: Any) -> None:
         body = json.dumps(payload, ensure_ascii=False, indent=2, default=str).encode("utf-8")
@@ -111,6 +116,22 @@ class BillingHandler(BaseHTTPRequestHandler):
                     "POST /api/dispatch/rounds/{id}/commands",
                     "POST /api/dispatch/rounds/{id}/pool/{trailer_id}/release",
                     "GET /api/dispatch/events/{event_id}",
+                    "POST /api/station/config",
+                    "POST /api/station/peers",
+                    "GET /api/station/status",
+                    "POST /api/cross/transfers",
+                    "GET /api/cross/handovers",
+                    "GET /api/cross/handovers/{id}",
+                    "POST /api/cross/handovers/{id}/mark-sent",
+                    "POST /api/cross/handovers/{id}/cancel",
+                    "POST /api/cross/handovers/{id}/rollback",
+                    "POST /api/cross/handovers/{id}/accept",
+                    "POST /api/cross/handovers/{id}/reject",
+                    "POST /api/cross/handovers/{id}/meter-split",
+                    "POST /api/cross/inbox",
+                    "GET /api/cross/inbox",
+                    "POST /api/cross/outbox",
+                    "GET /api/cross/trailers/{id}/segments",
                 ],
             }
         if parts == ["api", "trailers"]:
@@ -144,7 +165,19 @@ class BillingHandler(BaseHTTPRequestHandler):
             return self.dispatch.get_round(parts[3])
         if len(parts) == 4 and parts[:2] == ["api", "dispatch"] and parts[2] == "events":
             return self.dispatch.get_event(parts[3])
-        raise ServiceError(404, "route_not_found", f"no GET route for {path}")
+        if parts == ["api", "station", "status"]:
+            return self.cross.status()
+        if parts == ["api", "cross", "handovers"]:
+            return self.cross.list_handovers(query.get("trailer_id"))
+        if len(parts) == 4 and parts[:3] == ["api", "cross", "handovers"]:
+            return self.cross.get_handover(parts[3])
+        if parts == ["api", "cross", "inbox"]:
+            return self.cross.list_inbox()
+        if (len(parts) == 5 and parts[:3] == ["api", "cross", "trailers"]
+                and parts[4] == "segments"):
+            return self.cross.list_segments(parts[3])
+        raise ServiceError(404, "route_not_found",
+                           f"no GET route for /{'/'.join(parts)}")
 
     def _route_post(self, parts: list[str], body: dict[str, Any]) -> Any:
         s = self.service
@@ -183,6 +216,36 @@ class BillingHandler(BaseHTTPRequestHandler):
         if (len(parts) == 7 and parts[:3] == ["api", "dispatch", "rounds"]
                 and parts[4] == "pool" and parts[6] == "release"):
             return self.dispatch.release_trailer(parts[3], parts[5], body)
+        if parts == ["api", "station", "config"]:
+            return self.cross.configure_station(body)
+        if parts == ["api", "station", "peers"]:
+            return self.cross.add_peer(body)
+        if parts == ["api", "cross", "transfers"]:
+            return self.cross.create_transfer(body)
+        if parts == ["api", "cross", "inbox"]:
+            envelope = body.get("envelope") if "envelope" in body else body
+            return self.cross.import_envelope(envelope)
+        if parts == ["api", "cross", "outbox"]:
+            return {"envelopes": self.cross.outbox(body.get("doc_id"))}
+        if len(parts) == 5 and parts[:3] == ["api", "cross", "handovers"]:
+            doc_id = parts[3]
+            action = parts[4]
+            if action == "mark-sent":
+                return self.cross.mark_sent(doc_id, body)
+            if action == "cancel":
+                return self.cross.cancel_transfer(doc_id, body)
+            if action == "rollback":
+                return self.cross.rollback_transfer(doc_id, body)
+            if action == "accept":
+                # Receiver-side decision; the signed receipt is then carried to
+                # the origin's /api/cross/inbox (see GET outbox).
+                return self.cross.accept_inbound(doc_id, body)
+            if action == "reject":
+                return self.cross.reject_inbound(doc_id, body)
+            if action == "meter-split":
+                return self.cross.split_meter_interval(
+                    body["trailer_id"], {**body, "doc_id": doc_id})
+            raise ServiceError(404, "route_not_found", action)
         raise ServiceError(404, "route_not_found", f"no POST route for /{'/'.join(parts)}")
 
 
@@ -191,10 +254,11 @@ class BillingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, server_address: tuple[str, int], service: Service,
-                 dispatch: DispatchService):
+                 dispatch: DispatchService, cross: CrossStationService):
         super().__init__(server_address, BillingHandler)
         self.service = service
         self.dispatch = dispatch
+        self.cross = cross
 
 
 def _now() -> str:
@@ -209,7 +273,8 @@ def build_server(db_path: str = ":memory:", host: str = "127.0.0.1", port: int =
     store = Store(db_path)
     service = Service(store)
     dispatch = DispatchService(store, service)
-    return BillingHTTPServer((host, port), service, dispatch)
+    cross = CrossStationService(store, service)
+    return BillingHTTPServer((host, port), service, dispatch, cross)
 
 
 def main(argv: list[str] | None = None) -> None:

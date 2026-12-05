@@ -287,7 +287,105 @@ CREATE TABLE IF NOT EXISTS dispatch_events (
     result_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- Cross-station trailer handover
+--
+-- Every station runs its own process and database.  Station identity and peer
+-- trust (shared HMAC keys) are configured in advance.  Transfer orders,
+-- receipts and meter-clip credentials travel as signed envelopes that staff
+-- can carry between stations, so no central service is required.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS station_config (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS station_peers (
+    station_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    hmac_key TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trailer_custody (
+    trailer_id TEXT PRIMARY KEY REFERENCES trailers(id),
+    -- local: this station may run normal business; handing_over: an outbound
+    -- order is open and every new commitment is blocked; away: another station
+    -- currently holds the trailer.
+    state TEXT NOT NULL,
+    home_station_id TEXT NOT NULL,
+    current_station_id TEXT NOT NULL,
+    active_segment_id TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cross_handovers (
+    doc_id TEXT PRIMARY KEY,
+    trailer_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    -- outbound: created by this station; inbound: signed by a peer.
+    direction TEXT NOT NULL,
+    from_station TEXT NOT NULL,
+    to_station TEXT NOT NULL,
+    handover_at TEXT NOT NULL,
+    remaining_kwh INTEGER NOT NULL,
+    meter_id TEXT NOT NULL,
+    meter_reading INTEGER NOT NULL,
+    witness1 TEXT NOT NULL,
+    witness2 TEXT NOT NULL,
+    -- proposed | received | accepted | rejected | returned | cancelled | stale
+    state TEXT NOT NULL,
+    order_envelope_json TEXT NOT NULL,
+    receipt_envelope_json TEXT,
+    sent_at TEXT,
+    expires_at TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    event_id TEXT UNIQUE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS inbound_documents (
+    doc_id TEXT NOT NULL,
+    envelope_type TEXT NOT NULL,
+    from_station TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    -- processed | duplicate | stale | untrusted | bad_signature
+    disposition TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (doc_id, envelope_type)
+);
+
+CREATE TABLE IF NOT EXISTS ledger_segments (
+    id TEXT PRIMARY KEY,
+    trailer_id TEXT NOT NULL,
+    station_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    -- legacy: pre-feature books of the home station; inbound_accept: opened by
+    -- a signed cross-station handover.
+    started_via TEXT NOT NULL,
+    opening_balance INTEGER,
+    opening_meter_id TEXT,
+    opening_reading INTEGER,
+    started_at TEXT NOT NULL,
+    closed_at TEXT,
+    close_reason TEXT NOT NULL DEFAULT '',
+    prior_segment_id TEXT,
+    cross_handover_doc TEXT,
+    UNIQUE(trailer_id, station_id, seq)
+);
 """
+
+# Columns added to existing evidence tables so every new row is attributed to
+# the ledger segment active when it was written.
+SEGMENT_COLUMNS = {
+    "energy_supplies": "segment_id TEXT",
+    "sessions": "segment_id TEXT",
+    "trailer_handovers": "segment_id TEXT",
+}
 
 
 class Store:
@@ -303,8 +401,19 @@ class Store:
         with self.lock:
             self.conn.executescript(SCHEMA)
             self.conn.execute(
-                "INSERT OR IGNORE INTO schema_meta(key,value) VALUES('schema_version','1')"
+                "INSERT OR IGNORE INTO schema_meta(key,value) VALUES('schema_version','2')"
             )
+            self._migrate_segment_columns()
+
+    def _migrate_segment_columns(self) -> None:
+        """Add the segment_id column to older databases (SQLite has no ADD COLUMN IF)."""
+        for table, column_def in SEGMENT_COLUMNS.items():
+            existing = {row["name"] for row in self.conn.execute(
+                f"PRAGMA table_info({table})"
+            ).fetchall()}
+            column_name = column_def.split()[0]
+            if column_name not in existing:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column_def}")
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:

@@ -233,8 +233,12 @@ class DispatchService:
                     409, "trailer_already_pooled",
                     f"trailer {tid} is still in round {already['round_id']}",
                 )
-            # The opening balance is the measured balance of the existing ledger.
-            balance = self.billing._current_balance(conn, tid)
+            # A trailer pending cross-station handover or held elsewhere cannot
+            # enter a new emergency pool.
+            self.billing._gate_local_commitment(conn, tid, "emergency pool entry")
+            # The opening balance is the measured balance of the current ledger
+            # segment (or the whole legacy ledger when custody is not configured).
+            balance = self.billing.segment_balance(conn, tid)
             if balance < 0 or balance > cap:
                 raise ServiceError(
                     422, "invalid_opening_balance",

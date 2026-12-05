@@ -46,6 +46,8 @@ def as_dict(row: Any) -> dict[str, Any]:
 class Service:
     def __init__(self, store: Store):
         self.store = store
+        # Set by CrossStationService when cross-station handover is configured.
+        self.cross: Any = None
 
     # ------------------------------------------------------------------ helpers
     def _latest_evidence_seq(self, conn: Any) -> int:
@@ -165,6 +167,101 @@ class Service:
         )
         return int(supply) - int(discharge)
 
+    # ------------------------------------------------- cross-station custody/segments
+    def _custody_row(self, conn: Any, trailer_id: str) -> Optional[Any]:
+        return conn.execute(
+            "SELECT * FROM trailer_custody WHERE trailer_id=?", (trailer_id,)
+        ).fetchone()
+
+    def _active_segment(self, conn: Any, trailer_id: str) -> Optional[str]:
+        """The ledger segment that new local evidence belongs to.
+
+        Returns ``None`` when cross-station custody is not configured, which
+        keeps every legacy database behaving exactly as before.
+        """
+        if self.cross is None:
+            return None
+        custody = self._custody_row(conn, trailer_id)
+        if custody is None:
+            return None
+        return custody["active_segment_id"]
+
+    def _gate_local_commitment(self, conn: Any, trailer_id: str, action: str) -> None:
+        """Block new local promises while a handover is open or the trailer is away."""
+        if self.cross is None:
+            return
+        custody = self._custody_row(conn, trailer_id)
+        if custody is None:
+            return
+        if custody["state"] == "handing_over":
+            raise ServiceError(
+                409, "trailer_handing_over",
+                f"trailer {trailer_id} is pending cross-station handover; the trailer can "
+                "either leave or stay performing, but no new power commitment is accepted",
+            )
+        if custody["state"] == "away":
+            raise ServiceError(
+                409, "trailer_at_other_station",
+                f"trailer {trailer_id} is currently held by another station; {action} is refused",
+            )
+
+    def segment_balance(self, conn: Any, trailer_id: str) -> int:
+        """Measured balance of the segment currently open at this station.
+
+        Legacy stations without custody keep the original whole-ledger balance.
+        A segment opened by an inbound handover starts from the signed handover
+        balance; only supplies/discharges attributed to that segment move it, so
+        later corrections of old-segment books cannot change the new segment.
+        """
+        if self.cross is None:
+            return self._current_balance(conn, trailer_id)
+        custody = self._custody_row(conn, trailer_id)
+        if custody is None:
+            return self._current_balance(conn, trailer_id)
+        seg_id = custody["active_segment_id"]
+        seg = conn.execute("SELECT * FROM ledger_segments WHERE id=?", (seg_id,)).fetchone()
+        if seg is None or seg["started_via"] == "legacy":
+            return self._current_balance(conn, trailer_id)
+        opening = int(seg["opening_balance"])
+        supplies = conn.execute(
+            "SELECT COALESCE(SUM(delta_kwh),0) AS t FROM energy_supplies "
+            "WHERE trailer_id=? AND segment_id=?",
+            (trailer_id, seg_id),
+        ).fetchone()["t"]
+        discharge = conn.execute(
+            "SELECT COALESCE(SUM(end_reading - start_reading),0) AS t FROM trailer_handovers "
+            "WHERE trailer_id=? AND segment_id=? AND kind='interval' AND status='active'",
+            (trailer_id, seg_id),
+        ).fetchone()["t"]
+        return opening + int(supplies) - int(discharge)
+
+    def _balance_at_scoped(self, conn: Any, trailer_id: str, moment: str) -> int:
+        seg_id = self._active_segment(conn, trailer_id)
+        if seg_id is None:
+            return self._balance_at(conn, trailer_id, moment)
+        seg = conn.execute("SELECT * FROM ledger_segments WHERE id=?", (seg_id,)).fetchone()
+        if seg is None or seg["started_via"] == "legacy":
+            return self._balance_at(conn, trailer_id, moment)
+        moment_dt = parse_dt(moment)
+        opening = int(seg["opening_balance"])
+        supplies = conn.execute(
+            "SELECT delta_kwh, at FROM energy_supplies WHERE trailer_id=? AND segment_id=?",
+            (trailer_id, seg_id),
+        ).fetchall()
+        supply = sum(int(r["delta_kwh"]) for r in supplies if parse_dt(r["at"]) <= moment_dt)
+        handovers = conn.execute(
+            """
+            SELECT interval_end, end_reading, start_reading FROM trailer_handovers
+            WHERE trailer_id=? AND segment_id=? AND kind='interval' AND status='active'
+            """,
+            (trailer_id, seg_id),
+        ).fetchall()
+        discharge = sum(
+            int(h["end_reading"]) - int(h["start_reading"])
+            for h in handovers if parse_dt(h["interval_end"]) <= moment_dt
+        )
+        return opening + supply - discharge
+
     # ------------------------------------------------------------- setup APIs
     def create_trailer(self, data: Mapping[str, Any]) -> dict[str, Any]:
         tid = data.get("id") or new_id("TRL")
@@ -177,6 +274,8 @@ class Service:
                 (tid, name, now_iso()),
             )
             self._audit(conn, "trailer", tid, "trailer.created", {"name": name}, data.get("event_id"))
+            if self.cross is not None:
+                self.cross.attach_new_trailer(conn, tid)
         return self.get_trailer(tid)
 
     def create_site(self, data: Mapping[str, Any]) -> dict[str, Any]:
@@ -202,14 +301,19 @@ class Service:
         at = data.get("at") or now_iso()
         with self.store.tx() as conn:
             self._require_trailer(conn, trailer_id)
+            self._gate_local_commitment(conn, trailer_id, "energy supply")
+            segment_id = self._active_segment(conn, trailer_id)
             conn.execute(
                 """
-                INSERT INTO energy_supplies(id,trailer_id,delta_kwh,at,note,event_id,created_at)
-                VALUES(?,?,?,?,?,?,?)
+                INSERT INTO energy_supplies(id,trailer_id,delta_kwh,at,note,event_id,created_at,
+                    segment_id)
+                VALUES(?,?,?,?,?,?,?,?)
                 """,
-                (eid, trailer_id, delta, at, data.get("note", ""), data.get("event_id"), now_iso()),
+                (eid, trailer_id, delta, at, data.get("note", ""), data.get("event_id"),
+                 now_iso(), segment_id),
             )
-            self._audit(conn, "energy_supply", eid, "energy.supply", dict(data), data.get("event_id"))
+            self._audit(conn, "energy_supply", eid, "energy.supply",
+                        {**dict(data), "segment_id": segment_id}, data.get("event_id"))
         return as_dict(self.store.fetchone("SELECT * FROM energy_supplies WHERE id=?", (eid,)))
 
     def create_session(self, data: Mapping[str, Any]) -> dict[str, Any]:
@@ -228,6 +332,8 @@ class Service:
             permit = as_integer(permit, "permit_kwh")
         with self.store.tx() as conn:
             self._require_trailer(conn, trailer_id)
+            self._gate_local_commitment(conn, trailer_id, "session creation")
+            segment_id = self._active_segment(conn, trailer_id)
             if site_id:
                 site = conn.execute("SELECT * FROM sites WHERE id=?", (site_id,)).fetchone()
                 if site is None or site["trailer_id"] != trailer_id:
@@ -237,15 +343,16 @@ class Service:
             conn.execute(
                 """
                 INSERT INTO sessions(id,event_name,township,site_id,trailer_id,unit_price,
-                                    period_start,period_end,status,created_at,updated_at)
-                VALUES(?,?,?,?,?,?,?,?, 'open', ?, ?)
+                                    period_start,period_end,status,created_at,updated_at,segment_id)
+                VALUES(?,?,?,?,?,?,?,?, 'open', ?, ?, ?)
                 """,
                 (
                     sid, data["event_name"], data.get("township", ""), site_id, trailer_id, price,
-                    start, end, now_iso(), now_iso(),
+                    start, end, now_iso(), now_iso(), segment_id,
                 ),
             )
-            self._audit(conn, "session", sid, "session.created", dict(data), data.get("event_id"))
+            self._audit(conn, "session", sid, "session.created",
+                        {**dict(data), "segment_id": segment_id}, data.get("event_id"))
             if permit is not None:
                 self._insert_permit(
                     conn, sid, int(permit), data.get("permit_reason", "initial power permit"),
@@ -280,8 +387,10 @@ class Service:
             new_state = "reserved"
 
         if new_state == "reserved":
-            balance = self._current_balance(conn, self._session_trailer(conn, session_id))
-            reserved_now = self._reserved_total(conn, self._session_trailer(conn, session_id))
+            trailer_id = self._session_trailer(conn, session_id)
+            self._gate_local_commitment(conn, trailer_id, "power permit")
+            balance = self.segment_balance(conn, trailer_id)
+            reserved_now = self._reserved_total(conn, trailer_id)
             if latest is not None and latest["state"] == "reserved":
                 reserved_after = reserved_now - old_permit + new_permit
             else:
@@ -450,14 +559,22 @@ class Service:
         normalized = self._normalize_handover(data)
         with self.store.tx() as conn:
             self._require_trailer(conn, trailer_id)
+            custody = self._custody_row(conn, trailer_id) if self.cross is not None else None
+            if custody is not None and custody["state"] == "away":
+                raise ServiceError(
+                    409, "trailer_at_other_station",
+                    f"trailer {trailer_id} is held by another station; meter evidence is refused",
+                )
             if conn.execute("SELECT 1 FROM trailer_handovers WHERE id=?", (hid,)).fetchone():
                 raise ServiceError(409, "handover_exists", f"handover {hid} already exists")
+            segment_id = self._active_segment(conn, trailer_id)
             conn.execute(
                 """
                 INSERT INTO trailer_handovers(id,trailer_id,kind,meter_id,interval_start,interval_end,
                     start_reading,end_reading,old_meter_id,old_end_reading,new_meter_id,
-                    new_start_reading,witness1,witness2,status,corrects_id,reason,event_id,created_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',NULL,?,?,?)
+                    new_start_reading,witness1,witness2,status,corrects_id,reason,event_id,
+                    created_at,segment_id)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',NULL,?,?,?,?)
                 """,
                 (
                     hid, trailer_id, normalized["kind"], normalized["meter_id"],
@@ -466,11 +583,12 @@ class Service:
                     normalized["old_meter_id"], normalized["old_end_reading"],
                     normalized["new_meter_id"], normalized["new_start_reading"],
                     normalized["witness1"], normalized["witness2"], normalized["reason"],
-                    data.get("event_id"), now_iso(),
+                    data.get("event_id"), now_iso(), segment_id,
                 ),
             )
             self._audit(conn, "trailer_handover", hid, "trailer.handover_recorded",
-                        {"trailer_id": trailer_id, **normalized}, data.get("event_id"))
+                        {"trailer_id": trailer_id, **normalized, "segment_id": segment_id},
+                        data.get("event_id"))
         return self.get_handover(hid)
 
     def correct_handover(self, handover_id: str, data: Mapping[str, Any]) -> dict[str, Any]:
@@ -479,28 +597,30 @@ class Service:
             if old is None:
                 raise ServiceError(404, "handover_not_found", handover_id)
             normalized = self._normalize_handover(data, old)
-            new_id = data.get("id") or new_id("HOC")
+            new_handover_id = data.get("id") or new_id("HOC")
             conn.execute("UPDATE trailer_handovers SET status='superseded' WHERE id=?", (handover_id,))
             conn.execute(
                 """
                 INSERT INTO trailer_handovers(id,trailer_id,kind,meter_id,interval_start,interval_end,
                     start_reading,end_reading,old_meter_id,old_end_reading,new_meter_id,
-                    new_start_reading,witness1,witness2,status,corrects_id,reason,event_id,created_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?)
+                    new_start_reading,witness1,witness2,status,corrects_id,reason,event_id,
+                    created_at,segment_id)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?)
                 """,
                 (
-                    new_id, old["trailer_id"], normalized["kind"], normalized["meter_id"],
+                    new_handover_id, old["trailer_id"], normalized["kind"], normalized["meter_id"],
                     normalized["interval_start"], normalized["interval_end"],
                     normalized["start_reading"], normalized["end_reading"],
                     normalized["old_meter_id"], normalized["old_end_reading"],
                     normalized["new_meter_id"], normalized["new_start_reading"],
                     normalized["witness1"], normalized["witness2"], handover_id,
                     normalized["reason"], data.get("event_id"), now_iso(),
+                    old["segment_id"] if "segment_id" in old.keys() else None,
                 ),
             )
-            self._audit(conn, "trailer_handover", new_id, "trailer.handover_corrected",
+            self._audit(conn, "trailer_handover", new_handover_id, "trailer.handover_corrected",
                         {"corrects_id": handover_id, **normalized}, data.get("event_id"))
-        return self.get_handover(new_id)
+        return self.get_handover(new_handover_id)
 
     def get_handover(self, handover_id: str) -> dict[str, Any]:
         row = self.store.fetchone("SELECT * FROM trailer_handovers WHERE id=?", (handover_id,))
@@ -541,7 +661,7 @@ class Service:
 
             available = data.get("available_kwh")
             if available is None:
-                available = self._balance_at(conn, trailer_id, start)
+                available = self._balance_at_scoped(conn, trailer_id, start)
             else:
                 available = as_integer(available, "available_kwh")
 
@@ -1074,7 +1194,20 @@ class Service:
         meter_total = sum(int(h["end_reading"]) - int(h["start_reading"]) for h in active_intervals)
         supply_total = sum(int(s["delta_kwh"]) for s in supplies)
         balance = supply_total - meter_total
+        # When the trailer runs inside an inbound ledger segment, the committable
+        # balance starts from the signed handover balance and only this segment's
+        # evidence moves it; old-segment corrections stay out of it.
+        segment_balance = self.segment_balance(conn, trailer_id)
         reserved = self._reserved_total(conn, trailer_id)
+        custody_view: Optional[dict[str, Any]] = None
+        segments: list[dict[str, Any]] = []
+        if self.cross is not None:
+            custody_row = self._custody_row(conn, trailer_id)
+            if custody_row is not None:
+                custody_view = as_dict(custody_row)
+            segments = [as_dict(r) for r in conn.execute(
+                "SELECT * FROM ledger_segments WHERE trailer_id=? ORDER BY seq", (trailer_id,)
+            ).fetchall()]
 
         sessions = conn.execute("SELECT * FROM sessions WHERE trailer_id=? ORDER BY created_at", (trailer_id,)).fetchall()
         credential_rows = conn.execute(
@@ -1116,14 +1249,16 @@ class Service:
         physical_gap = meter_total - attributed_qty
         checks = {
             "master_meter_conservation": physical_gap == 0,
-            "energy_balance_nonnegative": balance >= 0,
-            "commitment_margin_nonnegative": balance - reserved >= 0,
+            "energy_balance_nonnegative": segment_balance >= 0,
+            "commitment_margin_nonnegative": segment_balance - reserved >= 0,
             "no_open_adjustment": len(open_adjustments) == 0,
             "evidence_anomalies": not anomalies,
         }
         return {
             "trailer_id": trailer_id,
             "trailer_name": trailer["name"],
+            "custody": custody_view,
+            "ledger_segments": segments,
             "physical": {
                 "active_handover_count": len(active_intervals),
                 "replacement_count": sum(1 for h in handovers if h["kind"] == "meter_replacement"),
@@ -1138,8 +1273,9 @@ class Service:
                 "supply_kwh": supply_total,
                 "meter_discharge_kwh": meter_total,
                 "available_balance_kwh": balance,
+                "segment_balance_kwh": segment_balance,
                 "reserved_permit_kwh": reserved,
-                "free_to_commit_kwh": balance - reserved,
+                "free_to_commit_kwh": segment_balance - reserved,
             },
             "financial_attribution": {
                 "session_count": len(sessions),

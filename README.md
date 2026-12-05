@@ -9,17 +9,20 @@ battery_billing/
   solver.py            # 整数可行域与每场用量区间投影
   analysis.py          # 分表有界增量、丢失/回滚、总表交接与换表分析
   storage.py           # SQLite 表结构、追加式证据与事务
-  service.py           # 领域服务、并发串行化、凭据生命周期、三方核对
+  service.py           # 领域服务、并发串行化、凭据生命周期、三方核对、分段台账门禁
   dispatch.py          # 应急派车：时隙动作、路况情景搜索与状态重放（纯逻辑）
   dispatch_service.py  # 应急派车：轮次、预约、逐格发令、揭晓与退池（事务/幂等）
+  cross_station.py     # 跨站交车：站点身份/对等信任、签名信封、交车状态机与分段记账
   server.py            # stdlib HTTP/JSON 接口
   timeutil.py          # ISO-8601 时间处理
 scripts/
   timeline_demo.py     # 小型时间线：启动本地 HTTP 服务并复现完整业务
   dispatch_demo.py     # 应急派车：路况揭晓前后的完整派车演示
+  cross_station_demo.py # 两站独立进程：接车、回执丢失、返站、旧凭据迟到、表计拆分
 tests/
   test_billing.py      # 求解器、生命周期、负余量、并发 HTTP 写入测试
   test_dispatch.py     # 应急派车引擎、服务、HTTP 与重启/幂等测试
+  test_cross_station.py # 跨站信任、状态机、分段隔离、表计拆分、重启与并发测试
 ```
 
 运行环境：Python 3.11+，无第三方依赖。
@@ -73,7 +76,7 @@ curl -s http://127.0.0.1:8080/health
 python3 -m unittest discover -s tests -v
 ```
 
-当前包含 21 个测试，覆盖：
+当前包含 35 个测试，覆盖：
 
 - 单场唯一、其余未知时先确认；
 - 可用电量收紧求和约束；
@@ -85,6 +88,7 @@ python3 -m unittest discover -s tests -v
 - 10 条分表记录与 3 次许可修订并发到达不丢失；
 - 应急派车引擎：分情景方案、揭晓封线只限制新出发（在途可到站）、充电点每格一车、开供全额扣减；
 - 应急派车服务：入池校验与旧许可拦截、不可行预约拒绝、逐格发令、揭晓登记、幂等重放/冲突、退池与重启恢复。
+- 跨站交车：HMAC 信任与验签、待交接承诺门禁、拒收才可退回/超时保持待定、接车开新段且旧段更正不串段、跨点表计拆分沿接、收件幂等与旧序号 `stale`、重启恢复与并发不双承诺。
 
 ### 4. 应急派车演示（路况揭晓前后）
 
@@ -104,6 +108,33 @@ python3 scripts/dispatch_demo.py
 
 ```text
 DEMO PASSED: 路况揭晓前后的应急派车、公共先行动作、在途到站、幂等发令与退池交接全部复现
+```
+
+### 5. 两站跨站交车演示（独立进程、独立数据库、无中心服务）
+
+```bash
+python3 scripts/cross_station_demo.py
+```
+
+脚本在本机启动**两个互不依赖的 HTTP 服务**（各自一个 SQLite 库、各自的站点身份与对等信任），用一个“工作人员转送”助手在两站收件箱之间传递签名信封，复现：
+
+- 活动许可/未退池应急入池拦截交车；进入待交接后该车的新许可、补能、新场次、再入池全部被拒；
+- 接车站只信任预置对等站、校验 HMAC 信封签名与“已停止承诺”声明后才接车并开新记账段；
+- 接车回执在返程丢失，原站重启后仍保持 `handing_over`，超时不退回、不双承诺；之后从对站发件箱重补持久回执才办结；
+- 接车站沿用原车号按交接余额记账，再次交车返站后原站凭有效交接凭据开新段，旧段账目仍可查；
+- 旧序号交接凭据迟到只登记为 `stale`，不会把已返站的车切回旧状态；
+- 跨过交接时刻的总表区间在交接读数处拆成两段分别登记，右片段做成签名 `meter_clip` 凭据在接车站沿表号/读数入账，交接读数本身零放电。
+
+成功时末尾输出：
+
+```text
+DEMO PASSED: 两站独立运行、回执丢失保持待定、重启恢复、返站新段记账、旧凭据迟到不回滚、跨点表计拆分沿接全部复现
+```
+
+可保留两站数据库并指定端口：
+
+```bash
+python3 scripts/cross_station_demo.py --db-dir data/cross --port-east 18081 --port-west 18082
 ```
 
 ## 时间线复现的业务数字
@@ -392,6 +423,83 @@ curl -s http://127.0.0.1:8080/api/dispatch/rounds/RND-01/commands \
 - `common_prefix`：各情景必须共享的揭晓前动作；
 - `scenario_plans`：每个尚可能情景（揭晓后仅实际情景）的完整可执行方案；
 - `search_limited`：各情景搜索是否触及节点上限（正常规模下为 `false`）。
+
+## 跨站交车（独立站点 · 预置信任 · 凭据人工转送）
+
+相邻乡镇接手电池拖车后各自继续发放供电许可、派车与记账。系统不引入任何中心服务：每个站点是独立进程、独立 SQLite 库，站点身份与对等信任通过预置的共享 HMAC 密钥建立。
+
+### 信任与信封
+
+- `POST /api/station/config` 配置本站 `station_id` 与签名密钥；`POST /api/station/peers` 预置对等站及其共享密钥。
+- 交车单、接/拒签收回执、跨点表计片段都是**签名信封**：
+
+  ```json
+  {"envelope_type": "transfer_order", "from_station": "EAST",
+   "to_station": "WEST", "alg": "HMAC-SHA256",
+   "payload": { ... }, "sig": "<HMAC-SHA256(payload, shared_key)>"}
+  ```
+
+- 信封可由工作人员离线携带（U 盘/纸质凭据），通过 `POST /api/cross/inbox` 投入对站；`POST /api/cross/outbox` 取回本站待送出的信封。收件先验签、再核对收件人与信任名单，不可信或签名错误一律拒绝并留审计。
+- 同一 `doc_id + envelope_type` 的收件登记唯一；同内容重投返回 `duplicate`，同号改内容（含重签篡改）返回 `409 inbound_content_conflict`，绝不覆盖首次持久结果。
+
+### 交车单与状态机
+
+交车单记录全局车号、转出/指定接车站、每车单调序号 `seq`、交接时刻、双方确认的现场剩余电量、总表表号与读数、两名现场见证人。
+
+```text
+转出站：  local ──开单──▶ handing_over ──收到持久接收回执──▶ away（旧段关闭）
+                       │                    ▲
+                       ├ 未送出可 cancel ──▶ local
+                       └ 收到持久拒收回执 ──▶ rejected ──rollback──▶ returned/local
+接车站：  (无车) ──投单──▶ received ──accept──▶ accepted（建车+开新段，发接收回执）
+                                      └reject──▶ rejected（发拒收回执，不建车）
+```
+
+- 有未释放的应急占池或仍占电量的 `reserved` 许可时，开单被 `trailer_in_emergency_pool` / `outstanding_permit` 拒绝。
+- 进入 `handing_over` 后，该车的新场次、许可修订、补能、应急入池全部被 `trailer_handing_over` 拒绝——车只能交走或留下履约，转出站不能再用它承诺新供电。
+- 接车站只有在信封来自可信原经办站、签名有效、且单据含 `commitments_stopped=true` 时才能 `accept`；接车才创建（若本站尚无）该车并开启新记账段。
+- **退回依据严格**：只有落库的签名拒收回执允许 `rollback`；超时、回执缺失、人工判断都不能退回，单据永久保持待定。未送出的单据可直接 `cancel`。
+- 旧序号防护：每车 `seq` 单调，收到序号不高于已知最大序号且并非同单重放的信封，登记为 `stale` 且不改任何状态，因此迟到的旧交接无法把已返站的车切回旧状态。
+
+### 分段记账
+
+- `ledger_segments` 为每车在本站的经办段。接车即开 `inbound_accept` 新段，`opening_balance` = 交接剩余电量、`opening_meter_id/opening_reading` = 交接表位；既有库自动补一条 `legacy` 段覆盖本站最初账目。
+- 新补能/放电/场次都带 `segment_id`，只计入当前段。新段可用余额 = 交接余额 + 本段补能 − 本段放电，**旧段后来的合法计量更正、结算无法改变新段可用电量**。
+- 接车后沿用原车号；旧段的电量明细、场次、凭据、款项保留在原经办站，其更正与结算仍在原站办理。
+- 车可再次交出或回到原站：返站接车再开新段、使用新的交接余额；原站历史段与旧账仍可经审计/核对接口查询。
+- 跨过交接时刻的总表计量区间不能整段计给某一站。`POST /api/cross/handovers/{id}/meter-split` 在交接读数处把一条双人交接区间拆成左（原站段）、右两条；右条作为签名 `meter_clip` 凭据送接车站入账，其起读数必须等于交接读数（表位沿接），交接读数本身在两侧都不产生放电。
+
+### 跨站 HTTP 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/station/config` | 配置本站身份与 HMAC 签名密钥 |
+| POST | `/api/station/peers` | 预置/更新可信对等站及共享密钥 |
+| GET | `/api/station/status` | 本站身份、信任名单、各车托管状态与待办（含等待方） |
+| POST | `/api/cross/transfers` | 转出站开交车单（校验占池/许可/余额后进入待交接） |
+| GET | `/api/cross/handovers` | 本站全部交接单（可按 `trailer_id` 过滤） |
+| GET | `/api/cross/handovers/{id}` | 单据详情、状态、`waiting_on` 与签名信封 |
+| POST | `/api/cross/handovers/{id}/mark-sent` | 标记单据已由工作人员送出 |
+| POST | `/api/cross/handovers/{id}/cancel` | 仅未送出的单据可撤销 |
+| POST | `/api/cross/handovers/{id}/rollback` | 凭持久拒收回执退回原站继续用车 |
+| POST | `/api/cross/handovers/{id}/accept` | 接车站接车并开新段，生成接收回执 |
+| POST | `/api/cross/handovers/{id}/reject` | 接车站拒收并生成拒收回执 |
+| POST | `/api/cross/handovers/{id}/meter-split` | 拆分跨交接点的总表区间，产出右片段签名凭据 |
+| POST | `/api/cross/inbox` | 工作人员/中继投入签名信封（验签、幂等、防旧） |
+| GET | `/api/cross/inbox` | 收件箱及每份信封的处置结果 |
+| POST | `/api/cross/outbox` | 取本站待转送信封（可按 `doc_id`） |
+| GET | `/api/cross/trailers/{id}/segments` | 某车在本站的记账段、期初余额与表位 |
+
+`GET /api/reconciliation?trailer_id=...` 在原核对基础上增加 `custody`（托管状态/当前段）、`ledger_segments` 与 `energy_balance.segment_balance_kwh`（本段可承诺余额），可直接看出本站能否接单、交车在等哪方确认、接车期初余额和表位。
+
+### 可靠性不变量
+
+所有跨站写操作与原计费写操作共用同一把服务锁和 `BEGIN IMMEDIATE` 事务；凭据重送、乱序、接收结果未送达、任一站重启都满足：
+
+- 不会双站同时有权承诺（待交接/离站期间原站门禁持续生效，重启后从 SQLite 恢复）；
+- 不会重复入账（收件登记与证据 `event_id` 双重幂等，表计片段按 ID 去重）；
+- 旧交接无法回滚已返站车辆（单调 `seq` + `stale` 判定）；
+- 转入站接车即可办本地业务与再次交车；原站即使丢失单独的接收回执，也能凭后到的有效交接凭据办理返站。
 
 ## 单位与边界约定
 - 电表读数、用量、许可、可用电量均为整数 kWh。

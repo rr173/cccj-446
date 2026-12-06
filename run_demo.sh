@@ -19,4 +19,14 @@ if [[ "${1:-}" == "dispatch" ]]; then
   exec python3 scripts/dispatch_demo.py "$@"
 fi
 
+if [[ "${1:-}" == "linework" ]]; then
+  shift
+  exec scripts/linework_curl_demo.sh "$@"
+fi
+
+if [[ "${1:-}" == "linework-py" ]]; then
+  shift
+  exec python3 scripts/work_permit_demo.py "$@"
+fi
+
 exec python3 scripts/timeline_demo.py "$@"

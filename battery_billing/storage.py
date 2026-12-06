@@ -377,6 +377,22 @@ CREATE TABLE IF NOT EXISTS ledger_segments (
     cross_handover_doc TEXT,
     UNIQUE(trailer_id, station_id, seq)
 );
+
+-- ---------------------------------------------------------------------------
+-- Linework / repair work-permit subsystem
+--
+-- The whole subsystem state (topology, switch commands, reports, work
+-- permits, trailer catalog and occupancies) is persisted as one versioned
+-- JSON snapshot, rewritten atomically inside the same BEGIN IMMEDIATE
+-- transaction that mutates it, so a restart continues with every issued
+-- command, report, permit and occupancy.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS app_kv_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 # Columns added to existing evidence tables so every new row is attributed to

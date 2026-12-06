@@ -13,16 +13,21 @@ battery_billing/
   dispatch.py          # 应急派车：时隙动作、路况情景搜索与状态重放（纯逻辑）
   dispatch_service.py  # 应急派车：轮次、预约、逐格发令、揭晓与退池（事务/幂等）
   cross_station.py     # 跨站交车：站点身份/对等信任、签名信封、交车状态机与分段记账
+  linework.py          # 检修工作票：拓扑、带电可达性、可达世界枚举与全状态安全判定（纯逻辑）
+  work_permits.py      # 检修工作票：指令/回报状态机、开票门禁、拖车占用与快照持久化
   server.py            # stdlib HTTP/JSON 接口
   timeutil.py          # ISO-8601 时间处理
 scripts/
   timeline_demo.py     # 小型时间线：启动本地 HTTP 服务并复现完整业务
   dispatch_demo.py     # 应急派车：路况揭晓前后的完整派车演示
   cross_station_demo.py # 两站独立进程：接车、回执丢失、返站、旧凭据迟到、表计拆分
+  work_permit_demo.py  # 检修工作票：乱序回报、全状态隔离、拖车占用与重启恢复（HTTP 演示）
+  linework_curl_demo.sh # 检修工作票：纯 curl 的可复跑本地调用示例（自启服务、含重启）
 tests/
   test_billing.py      # 求解器、生命周期、负余量、并发 HTTP 写入测试
   test_dispatch.py     # 应急派车引擎、服务、HTTP 与重启/幂等测试
   test_cross_station.py # 跨站信任、状态机、分段隔离、表计拆分、重启与并发测试
+  test_work_permits.py # 开票安全、乱序/矛盾回报、级联、占用门禁、并发与重启测试
 ```
 
 运行环境：Python 3.11+，无第三方依赖。
@@ -76,7 +81,7 @@ curl -s http://127.0.0.1:8080/health
 python3 -m unittest discover -s tests -v
 ```
 
-当前包含 35 个测试，覆盖：
+当前包含 55 个测试，覆盖：
 
 - 单场唯一、其余未知时先确认；
 - 可用电量收紧求和约束；
@@ -500,6 +505,129 @@ curl -s http://127.0.0.1:8080/api/dispatch/rounds/RND-01/commands \
 - 不会重复入账（收件登记与证据 `event_id` 双重幂等，表计片段按 ID 去重）；
 - 旧交接无法回滚已返站车辆（单调 `seq` + `stale` 判定）；
 - 转入站接车即可办本地业务与再次交车；原站即使丢失单独的接收回执，也能凭后到的有效交接凭据办理返站。
+
+## 检修工作票（现场隔离 · 乱序回报 · 拖车接电）
+
+停电抢修时多个班组同时在现场操作开关，调度台常常先收到后一步的回报。本子系统不依赖任何控制设备，全部在本地模拟：**可达状态枚举 + 全状态安全判定**，保证工作票有效期间检修点在任何仍可能发生的现场状态下都不带电。
+
+### 现场模型
+
+- 一次性登记：接点（节点）、双向固定连线、带初始分/合位置的开关、始终可用的市电源点、拖车接电口及其**专用开关（初始分闸）**。
+- 连线双向、开关闭合时等同导体；带电 = 从活动电源经固定连线与闭合开关的图可达性（BFS）。
+- 市电源始终可用；拖车只有在**登记为现场电源（占用）**后才能经专用开关合闸送电，未登记时专用开关禁止合闸。
+
+### 可达世界与开票安全
+
+回报在途时系统并不猜测“当前位置”，而是枚举与已知回报、前序规则一致的**全部可达开关位置世界**：
+
+- 已结清（已执行/已确认不执行）指令固定；未结指令可在满足前序集合的任意顺序下执行或不执行；
+- 已确认不执行的前序使其后继在物理上不可能执行，自动级联为不能执行；
+- 工作票注明班组与一个或多个接点。只有在**所有当前相符位置、以及从这些位置继续执行已下达指令的任何中间状态**下，指定接点都不带电时才开票——回报仍在途也适用；
+- 拒绝时返回 `409 permit_energization_possible`，`error.details.affected` 给出每个受影响接点，并附**一种会使其带电的可达状态**（各开关位置、已执行/待执行指令和一条电源→接点的完整导电路径）；
+- 新指令必须保证所有仍有效工作票继续隔离；重叠工作票必须各自交回，交回一张不会关闭另一张。
+
+### 开关指令与回报状态机
+
+```text
+pending（已下达，未回报）
+  ├─ executed 回报 ──▶ executed（同时传递证明其全部前序已执行）
+  └─ aborted  回报 ──▶ aborted（确认从未执行且今后不会执行；依赖它的指令级联 aborted）
+```
+
+- 指令给出目标位置和已下达的前序指令；前序未回报也可先下达，现场只有在全部前序实际执行后才能动手。
+- 同一开关上一条指令未结清时，不能再下达下一条（`switch_command_outstanding`）。
+- 回报按指令编号识别：原样重复不重复生效（`duplicate_noop`）；与已结清状态矛盾的回报返回 `409 report_contradiction` 且不改动状态——迟到的前序回报不能覆盖更新的状态。
+- 已确定执行或已确定不能执行的指令均视为结清。
+
+### 拖车占用门禁
+
+将拖车登记为现场电源时，其接电专用开关必须处于**已确认分闸且无未结指令**的状态，并且：
+
+- 只能占用本站**可承诺、无用电许可占用、未入应急池、无跨站转出**的拖车（四项分别可经接口置位模拟）；
+- 车辆与接电口都不能重复占用；
+- 只有专用开关恢复到同样的确认分闸位置（且无未结指令）才可解除占用；
+- 从占用登记到解除期间，发放/增加用电许可、应急入池、跨站转出入口等承诺全部被拒（`trailer_occupied`）。
+
+所有写操作在服务互斥锁 + `BEGIN IMMEDIATE` 事务内完成“校验—写状态—持久化”，互相冲突的并发提交只有一方成功；完整状态以版本化 JSON 快照存入 `app_kv_state`，**服务重启后沿用已下发指令、回报、工作票与拖车占用**。
+
+### 检修工作票 HTTP 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/linework/topology` | 一次性登记接点、连线、开关初始位置、市电源与接电口 |
+| GET | `/api/linework/topology` | 查询已登记拓扑 |
+| POST | `/api/linework/commands` | 下达开关指令（目标位置 + 前序指令编号） |
+| GET | `/api/linework/commands/{id}` | 查询单条指令状态 |
+| POST | `/api/linework/commands/{id}/reports` | 回报 `executed` / `aborted`（幂等、矛盾拒绝） |
+| POST | `/api/linework/permits` | 签发开工票（班组 + 接点列表；不安全则 409 并附带电状态） |
+| GET | `/api/linework/permits` | 全部工作票 |
+| GET | `/api/linework/permits/{id}` | 单张工作票 |
+| POST | `/api/linework/permits/{id}/return` | 班组交回工作票（重叠票各自交回） |
+| POST | `/api/linework/trailers` | 拖车进入本站可承诺目录并绑定接电口 |
+| POST | `/api/linework/trailers/{id}/occupancy` | 登记为现场电源（占用，含全部门禁） |
+| POST | `/api/linework/trailers/{id}/occupancy/release` | 专用开关确认分闸后解除占用 |
+| POST | `/api/linework/trailers/{id}/{committable,permit-occupied,emergency-pool,transfer-pending}` | 置位四项承诺门禁 |
+| GET | `/api/linework/status` | 工作票、未结指令、各接点 certain/possible/never 带电分类 |
+
+`GET /api/linework/status` 同时返回：`switch_positions.definite`（无未结指令的开关给出确定位置，有未结指令的标记 `unknown`）、`energization`（每个接点在全部可达世界中的 `certain` / `possible` / `never` 分类）、`reachable_world_count`、活动电源（市电 + 已占用接电口）、全部指令与工作票、拖车目录与占用记录。
+
+### 拓扑登记示例
+
+```bash
+curl -s http://127.0.0.1:8080/api/linework/topology \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "nodes": ["GRID", "BUS1", "F1", "F2", "PORT1"],
+    "links": [["F1", "F2"]],
+    "switches": [
+      {"id": "SW-GRID", "a": "GRID", "b": "BUS1", "initial": "closed"},
+      {"id": "SW-F1", "a": "BUS1", "b": "F1", "initial": "closed"},
+      {"id": "SW-F2", "a": "BUS1", "b": "F2", "initial": "closed"},
+      {"id": "SW-TRAILER", "a": "PORT1", "b": "BUS1", "initial": "open",
+       "dedicated": true, "port_of": "TRL-1"}
+    ],
+    "grid_sources": ["GRID"],
+    "ports": {"TRL-1": "PORT1"}
+  }'
+```
+
+### 不安全开票的拒绝响应示例
+
+```json
+{
+  "error": {
+    "code": "permit_energization_possible",
+    "message": "node 'F1' could be energized in a reachable state; ...",
+    "details": {
+      "affected": [
+        {
+          "node": "F1",
+          "positions": {"SW-GRID": "closed", "SW-F1": "closed", "SW-F2": "open", "SW-TRAILER": "open"},
+          "executed_commands": ["CMD-0001", "CMD-0002"],
+          "still_pending": ["CMD-0003"],
+          "path": [
+            {"from": "GRID", "to": "BUS1", "via": "switch", "conductor": "SW-GRID", "position": "closed"},
+            {"from": "BUS1", "to": "F1", "via": "switch", "conductor": "SW-F1", "position": "closed"}
+          ]
+        }
+      ]
+    }
+  }
+}
+```
+
+### 可复跑演示
+
+```bash
+# 纯 curl 版本：自启服务、临时库、含重启验证（也支持 PORT=... DB=... 固定参数）
+./run_demo.sh linework
+# 等价于
+scripts/linework_curl_demo.sh
+
+# 带逐步中文讲解与断言的 Python 版本（同样走 HTTP）
+./run_demo.sh linework-py
+python3 scripts/work_permit_demo.py
+```
 
 ## 单位与边界约定
 - 电表读数、用量、许可、可用电量均为整数 kWh。

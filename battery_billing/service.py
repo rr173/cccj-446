@@ -22,11 +22,13 @@ UNCERTAIN_STATUSES = {"frozen_unpaid", "pending_review"}
 
 
 class ServiceError(Exception):
-    def __init__(self, status: int = 400, code: str = "bad_request", message: str = ""):
+    def __init__(self, status: int = 400, code: str = "bad_request", message: str = "",
+                 payload: Optional[Mapping[str, Any]] = None):
         super().__init__(message or code)
         self.status = status
         self.code = code
         self.message = message or code
+        self.payload = payload
 
 
 def new_id(prefix: str) -> str:
